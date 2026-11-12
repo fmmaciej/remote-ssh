@@ -181,14 +181,18 @@ ms_update_run() {
   command -v git >/dev/null 2>&1 || { printf 'git is required for update.\n' >&2; return 127; }
   ms_physical_path "$repo" || return 1
   checkout="$MS_PATH"
+  printf '[*] Reading managed installation state\n'
   ms_update_preflight "$checkout" && ms_state_load || return 1
   initial_upstream="$MS_UPSTREAM"
   MS_RECOVERY_COMMAND=update
   for attempt in 1 2 3; do
+    printf '[*] Checking managed tools (attempt %s/3)\n' "$attempt"
     ms_state_load || return 1
     [[ "$MS_ADOPTED" != 0 ]] || ms_migration_preview || return 1
     ms_maintained_preflight && ms_lock_plan update "$MS_EXECUTABLES" || return 1
+    printf '[*] Acquiring update locks\n'
     ms_create_roots "$MS_EXECUTABLES" && ms_lock_acquire "${MS_REQUIRED_LOCKS[@]}" && ms_state_load || return 1
+    printf '[*] Recovering prior operations and rechecking managed tools\n'
     ms_recovery_gate && ms_journal_prepare || return 1
     [[ "$MS_ADOPTED" != 0 ]] || ms_migration_preview || return 1
     ms_maintained_preflight && ms_lock_plan update "$MS_EXECUTABLES" || return 1
@@ -201,6 +205,7 @@ ms_update_run() {
     ms_legacy_hints "${XDG_CONFIG_HOME:-$HOME/.config}/remote-ssh/expected-tools" && ms_migration_commit || return 1
   fi
   ms_recovery_gate && ms_journal_prepare && ms_member_list || return 1
+  printf '[*] Preparing update journal\n'
   MS_OPERATION=update MS_PUBLISH_CLI=0
   ms_journal_begin update install ${MS_MEMBERS[@]+"${MS_MEMBERS[@]}"} || return 1
   upstream="$MS_UPSTREAM" remote="${MS_UPSTREAM%%/*}" branch="${MS_UPSTREAM#*/}"

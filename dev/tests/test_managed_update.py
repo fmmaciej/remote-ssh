@@ -97,6 +97,18 @@ def test_update_executes_fresh_engine_and_preserves_untracked_files(
     (engine.repo / "local-note.md").write_text("keep untracked")
     result = command(engine, "update")
     assert_ok(result)
+    stages = [
+        "Reading managed installation state",
+        "Checking managed tools (attempt 1/3)",
+        "Acquiring update locks",
+        "Recovering prior operations and rechecking managed tools",
+        "Preparing update journal",
+        "Fetching origin/main",
+        "Resetting tracked files",
+        "Project refreshed.",
+    ]
+    positions = [result.stdout.index(stage) for stage in stages]
+    assert positions == sorted(positions)
     assert (engine.bin / "rg").readlink() == engine.opt / "rg-2.0/rg"
     assert (Path(engine.env["HOME"]) / "fresh-engine").read_text() == "fresh"
     assert (engine.repo / "local-note.md").read_text() == "keep untracked"
@@ -284,6 +296,18 @@ def test_update_rejects_extra_arguments_before_state_or_git(
     result = command(engine, "update", *args)
     assert result.returncode == 1
     assert result.stderr
+    assert not engine.opt.exists() and not engine.bin.exists()
+
+
+def test_update_announces_state_read_before_preflight(engine: EngineEnv) -> None:
+    result = engine.private(
+        'ms_update_preflight() { printf "preflight reached\\n"; return 1; }\n'
+        'ms_update_run "$REPO_DIR"\n'
+    )
+    assert result.returncode != 0
+    assert result.stdout.splitlines() == [
+        "[*] Reading managed installation state", "preflight reached",
+    ]
     assert not engine.opt.exists() and not engine.bin.exists()
 
 

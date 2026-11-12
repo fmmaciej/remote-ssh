@@ -392,3 +392,141 @@ def test_prune_claims_keep_pending_and_other_pairs_but_allow_current_inactive(
         'ms_state_load\nms_claims_collect prune\nms_claimed_path "$MS_PREFIX/rg-1.0"\n'
         '[[ "${MS_FOREIGN_CLAIM_PATHS[0]}" == "$MS_PREFIX/rg-1.0" ]]')
     assert_ok(result)
+
+
+# Include every row type and forward references. The publication and release
+# deliberately share a manifest root, which is legal and is not a duplicate row.
+VALIDATION_ROWS = (
+    'manifest "$MS_PREFIX/nvim-1.0" "share/nvim/runtime/a: file" file',
+    'member nvim',
+    'tool nvim bundle bin/nvim',
+    'alias nvim $\'nvim-alt:|\\nname\'',
+    'required nvim share/nvim/runtime dir',
+    'release nvim "$MS_PREFIX/nvim-1.0" 1.0 bundle bin/nvim',
+    'selector nvim "$MS_BIN/nvim" "$MS_PREFIX/nvim-1.0/bin/nvim" "$MS_PREFIX/nvim-1.0"',
+    'batch b1 update tools',
+    'item b1 nvim install queued 1 queued 0',
+    'reuse-intent b1 nvim "$MS_PREFIX/nvim-1.0" 1.0 bundle bin/nvim',
+    'refresh-intent b1 /synthetic/checkout origin/main ' + 'a' * 40 + ' "" planned',
+    'cli-intent b1 "$MS_BIN/remote-ssh" /synthetic/checkout/bin/remote-ssh intended',
+    'publication b1 nvim "$MS_PREFIX/.stage-nvim" "$MS_PREFIX/nvim-1.0" 1.0 bundle bin/nvim intended',
+    'link-intent b1 nvim "$MS_BIN/nvim" absent "" "$MS_PREFIX/nvim-1.0/bin/nvim" "$MS_PREFIX/nvim-1.0" intended',
+    'remove-intent b1 nvim link "$MS_BIN/nvim-alt" old-literal "$MS_PREFIX/nvim-1.0" intended optional',
+    'protected nvim "$MS_PREFIX/.stage-nvim" pending',
+    'result old-batch nvim install completed',
+)
+
+
+def validation_body() -> str:
+    return (
+        "ms_state_load\n"
+        + "\n".join(f"ms_row_add {row}" for row in VALIDATION_ROWS)
+        + "\nms_rows_validate\n"
+    )
+
+
+@pytest.mark.parametrize("duplicate", VALIDATION_ROWS)
+def test_indexed_validation_rejects_every_duplicate_row_key(
+    repo_dir: Path, tool_env: ToolStateEnv, runtime_bash: str, duplicate: str
+) -> None:
+    result = run(
+        repo_dir, tool_env, runtime_bash,
+        validation_body()
+        + f"ms_row_add {duplicate}\n"
+        + "if ms_rows_validate; then exit 91; fi\n",
+    )
+    assert_ok(result)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        'ms_row_find member nvim; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find alias nvim; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find required nvim; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find selector nvim; MS_ROWS[MS_INDEX+3]="$MS_PREFIX/nvim-9.0"',
+        'ms_row_find manifest; MS_ROWS[MS_INDEX]="$MS_PREFIX/nvim-9.0"',
+        'ms_row_find item b1; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find item b1; MS_ROWS[MS_INDEX+4]=0',
+        'ms_row_find cli-intent b1; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find refresh-intent b1; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find reuse-intent b1; MS_ROWS[MS_INDEX+2]="$MS_PREFIX/nvim-9.0"',
+        'ms_row_find publication b1; MS_ROWS[MS_INDEX]=missing',
+        'ms_row_find link-intent b1; MS_ROWS[MS_INDEX+1]=missing',
+        'ms_row_find link-intent b1; MS_ROWS[MS_INDEX+6]="$MS_PREFIX/nvim-9.0"',
+        'ms_row_find link-intent b1; MS_ROWS[MS_INDEX+5]="$MS_PREFIX/nvim-1.0/wrong"',
+        'ms_row_find remove-intent b1; MS_ROWS[MS_INDEX+5]="$MS_PREFIX/nvim-9.0"',
+        # A duplicate key stays forbidden even when non-key fields differ.
+        'ms_row_add required nvim share/nvim/runtime file',
+        'ms_row_add protected nvim "$MS_PREFIX/.stage-nvim" partial',
+        'ms_row_add result old-batch nvim uninstall failed',
+    ],
+)
+def test_indexed_validation_preserves_cross_reference_and_key_checks(
+    repo_dir: Path, tool_env: ToolStateEnv, runtime_bash: str, change: str
+) -> None:
+    result = run(
+        repo_dir, tool_env, runtime_bash,
+        validation_body() + change + "\nif ms_rows_validate; then exit 91; fi\n",
+    )
+    assert_ok(result)
+
+
+def test_large_manifest_validation_and_roundtrip_avoid_linear_row_searches(
+    repo_dir: Path, tool_env: ToolStateEnv, runtime_bash: str
+) -> None:
+    body = r'''
+ms_state_load
+ms_row_add tool nvim bundle bin/nvim
+ms_row_add member nvim
+ms_row_add release nvim "$MS_PREFIX/nvim-1.0" 1.0 bundle bin/nvim
+for ((n=0; n<3000; n++)); do
+  ms_row_add manifest "$MS_PREFIX/nvim-1.0" "share/nvim/runtime/file$n.vim" file
+done
+# Deterministic regression guard, not only a machine-dependent time threshold.
+ms_row_find() { printf 'unexpected linear row search\n' >&2; return 99; }
+ms_rows_validate
+ms_state_parse_fd "$MS_BIN" < <(ms_state_emit)
+[[ "${#MS_ROWS[@]}" == 15015 ]]
+'''
+    result = subprocess.run(
+        [runtime_bash, "-c", script(repo_dir, body)],
+        env=tool_env.env, text=True, capture_output=True, timeout=45,
+    )
+    assert_ok(result)
+
+
+def test_validation_cache_reuses_only_exact_old_and_new_snapshots(
+    repo_dir: Path, tool_env: ToolStateEnv, runtime_bash: str
+) -> None:
+    result = run(
+        repo_dir, tool_env, runtime_bash,
+        validation_body()
+        + r'''
+saved=("${MS_ROWS[@]}")
+ms_row_find item b1 nvim
+MS_ROWS[MS_INDEX+3]=running
+ms_rows_validate
+ms_validation_sort() { printf 'unexpected index rebuild\n' >&2; return 99; }
+ms_rows_validate
+MS_ROWS=("${saved[@]}")
+ms_rows_validate
+# Identical records under a different physical pair must not hit the cache.
+MS_PREFIX="$MS_PREFIX/other"
+if ms_rows_validate; then exit 91; fi
+''',
+    )
+    assert_ok(result)
+
+
+def test_validation_cache_does_not_trust_unchanged_disk_generation(
+    repo_dir: Path, tool_env: ToolStateEnv, runtime_bash: str
+) -> None:
+    prepare(repo_dir, tool_env, runtime_bash)
+    result = run(
+        repo_dir, tool_env, runtime_bash,
+        'ms_state_load\nms_row_add member rg\n'
+        'ms_state_emit >"$MS_SLOT/state"\n'
+        'if ms_state_load; then exit 91; fi\n',
+    )
+    assert_ok(result)

@@ -3,6 +3,10 @@
 
 ensure_this_file_sourced
 
+# Process-local only; never trust a generation number alone. Two exact snapshots
+# cover the old/new state re-read by commit guards and their registered children.
+MS_VALIDATED_STATE="" MS_PREVIOUS_VALIDATED_STATE=""
+
 ms_error() { printf 'Managed state: %s\n' "$*" >&2; return 1; }
 ms_uint() { [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]; }
 ms_name() { [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$ ]]; }
@@ -89,9 +93,9 @@ ms_row_add() {
 
 # Find first row with exact leading keys, returning its first field offset.
 ms_row_find() {
-  local type="$1" i=0 j match arg
+  local type="$1" i=0 j match arg size=${#MS_ROWS[@]}
   shift
-  while ((i < ${#MS_ROWS[@]})); do
+  while ((i < size)); do
     match=1 j=$((i + 2))
     if [[ "${MS_ROWS[i]}" == "$type" ]]; then
       for arg in "$@"; do
@@ -106,10 +110,10 @@ ms_row_find() {
 }
 
 ms_row_drop() {
-  local type="$1" i=0 j match arg
+  local type="$1" i=0 j match arg size=${#MS_ROWS[@]}
   local -a kept=()
   shift
-  while ((i < ${#MS_ROWS[@]})); do
+  while ((i < size)); do
     match=0 j=$((i + 2))
     if [[ "${MS_ROWS[i]}" == "$type" ]]; then
       match=1
@@ -165,13 +169,67 @@ ms_row_validate() {
 }
 ms_item_status() { case "$1" in queued|running|completed|failed|not-run) return 0 ;; *) return 1 ;; esac; }
 
+# Private, per-validation index. Length-prefixed fields preserve arbitrary path
+# bytes without eval, delimiter collisions, files, or Bash 4 associative arrays.
+ms_validation_key() {
+  local field
+  MS_VALIDATION_KEY=""
+  for field in "$@"; do MS_VALIDATION_KEY+="${#field}:$field"; done
+}
+
+ms_validation_sort() {
+  local size=${#MS_VALIDATION_KEYS[@]} width start left middle right end out i
+  local -a keys=() offsets=()
+  for ((width=1; width<size; width*=2)); do
+    keys=() offsets=()
+    for ((start=0; start<size; start+=width*2)); do
+      left=$start middle=$((start + width)) end=$((start + width * 2))
+      ((middle <= size)) || middle=$size
+      ((end <= size)) || end=$size
+      right=$middle
+      for ((out=start; out<end; out++)); do
+        if ((left < middle)) && { ((right >= end)) || [[ "${MS_VALIDATION_KEYS[left]}" < "${MS_VALIDATION_KEYS[right]}" ]]; }; then
+          i=$left left=$((left + 1))
+        else i=$right right=$((right + 1)); fi
+        keys[out]="${MS_VALIDATION_KEYS[i]}" offsets[out]="${MS_VALIDATION_OFFSETS[i]}"
+      done
+    done
+    MS_VALIDATION_KEYS=("${keys[@]}") MS_VALIDATION_OFFSETS=("${offsets[@]}")
+  done
+  for ((i=1; i<size; i++)); do
+    # Multiple receipts may authorize the same manifest root. Only row keys
+    # must be unique; the auxiliary root entries are existence checks.
+    if [[ "${MS_VALIDATION_KEYS[i]}" == "${MS_VALIDATION_KEYS[i-1]}" && "${MS_VALIDATION_KEYS[i]}" != 5:@root* ]]; then return 1; fi
+  done
+}
+
+ms_validation_find() {
+  local left=0 right=${#MS_VALIDATION_KEYS[@]} middle
+  ms_validation_key "$@"
+  while ((left < right)); do
+    middle=$(((left + right) / 2))
+    if [[ "${MS_VALIDATION_KEYS[middle]}" < "$MS_VALIDATION_KEY" ]]; then left=$((middle + 1))
+    elif [[ "${MS_VALIDATION_KEYS[middle]}" == "$MS_VALIDATION_KEY" ]]; then MS_INDEX=${MS_VALIDATION_OFFSETS[middle]}; return 0
+    else right=$middle; fi
+  done
+  return 1
+}
+
 ms_rows_validate() {
-  local i=0 j n type key_count old_index batches=0
-  while ((i < ${#MS_ROWS[@]})); do
+  local i=0 j n type key_count old_index batches=0 size=${#MS_ROWS[@]} LC_ALL=C MS_VALIDATION_KEY snapshot
+  local -a fields=() MS_VALIDATION_KEYS=() MS_VALIDATION_OFFSETS=()
+  # %q is a lossless, unambiguous in-memory encoding, never executable input.
+  # Parsing, private-mode checks and generation fencing still run on every read.
+  printf -v snapshot '%q ' "$MS_PREFIX" "$MS_BIN" "${MS_ROWS[@]+"${MS_ROWS[@]}"}"
+  if [[ "$snapshot" == "$MS_VALIDATED_STATE" ]]; then MS_INDEX=$MS_VALIDATED_INDEX; return 0; fi
+  if [[ "$snapshot" == "$MS_PREVIOUS_VALIDATED_STATE" ]]; then MS_INDEX=$MS_PREVIOUS_VALIDATED_INDEX; return 0; fi
+  while ((i < size)); do
     type="${MS_ROWS[i]}" n="${MS_ROWS[i+1]}"
     ms_row_arity "$type" && [[ "$n" == "$MS_ARITY" ]] || return 1
-    ((i + n + 2 <= ${#MS_ROWS[@]})) || return 1
-    ms_row_validate "$type" "${MS_ROWS[@]:i+2:n}" || return 1
+    ((i + n + 2 <= size)) || return 1
+    fields=()
+    for ((j=i+2; j<i+n+2; j++)); do fields+=("${MS_ROWS[j]}"); done
+    ms_row_validate "$type" "${fields[@]}" || return 1
     [[ "$type" != batch ]] || batches=$((batches + 1))
     ((batches <= 1)) || return 1
     case "$type" in
@@ -181,50 +239,52 @@ ms_rows_validate() {
       link-intent) key_count=3 ;;
       remove-intent) key_count=4 ;;
     esac
-    ms_row_find "$type" "${MS_ROWS[@]:i+2:key_count}" || return 1
-    old_index=$MS_INDEX
-    [[ "$old_index" == "$((i + 2))" ]] || return 1
+    ms_validation_key "$type" "${fields[@]:0:key_count}"
+    MS_VALIDATION_KEYS+=("$MS_VALIDATION_KEY") MS_VALIDATION_OFFSETS+=("$((i + 2))")
+    case "$type" in
+      release) ms_validation_key @root "${fields[1]}" ;;
+      publication) ms_validation_key @root "${fields[3]}" ;;
+      *) i=$((i + n + 2)); continue ;;
+    esac
+    MS_VALIDATION_KEYS+=("$MS_VALIDATION_KEY") MS_VALIDATION_OFFSETS+=("$((i + 2))")
     i=$((i + n + 2))
   done
+  ms_validation_sort || return 1
   # Cross-references keep malformed receipts from becoming authorization.
   i=0
-  while ((i < ${#MS_ROWS[@]})); do
+  while ((i < size)); do
     type="${MS_ROWS[i]}" j=$((i + 2))
     case "$type" in
-      member|alias|required) ms_row_find tool "${MS_ROWS[j]}" || return 1 ;;
-      selector) ms_row_find release "${MS_ROWS[j]}" "${MS_ROWS[j+3]}" || return 1 ;;
+      member|alias|required) ms_validation_find tool "${MS_ROWS[j]}" || return 1 ;;
+      selector) ms_validation_find release "${MS_ROWS[j]}" "${MS_ROWS[j+3]}" || return 1 ;;
       manifest)
         # A manifest may refer to a staged publication as well as a live claim.
-        local found=0 k=0
-        while ((k < ${#MS_ROWS[@]})); do
-          if [[ "${MS_ROWS[k]}" == release && "${MS_ROWS[k+3]}" == "${MS_ROWS[j]}" ]] ||
-            [[ "${MS_ROWS[k]}" == publication && "${MS_ROWS[k+5]}" == "${MS_ROWS[j]}" ]]; then found=1; fi
-          k=$((k + 2 + MS_ROWS[k+1]))
-        done
-        ((found)) || return 1 ;;
-      cli-intent|refresh-intent) ms_row_find batch "${MS_ROWS[j]}" || return 1 ;;
+        ms_validation_find @root "${MS_ROWS[j]}" || return 1 ;;
+      cli-intent|refresh-intent) ms_validation_find batch "${MS_ROWS[j]}" || return 1 ;;
       item)
-        ms_row_find batch "${MS_ROWS[j]}" || return 1
+        ms_validation_find batch "${MS_ROWS[j]}" || return 1
         local expected_member="${MS_ROWS[j+4]}" actual_member=0
         if [[ "${MS_ROWS[j+3]}" == completed ]]; then
           if [[ "${MS_ROWS[j+2]}" == install ]]; then expected_member=1; else expected_member=0; fi
         fi
-        ms_member_has "${MS_ROWS[j+1]}" && actual_member=1
+        ms_validation_find member "${MS_ROWS[j+1]}" && actual_member=1
         [[ "$actual_member" == "$expected_member" ]] || return 1 ;;
-      reuse-intent) ms_row_find item "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" && ms_row_find release "${MS_ROWS[j+1]}" "${MS_ROWS[j+2]}" || return 1 ;;
+      reuse-intent) ms_validation_find item "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" && ms_validation_find release "${MS_ROWS[j+1]}" "${MS_ROWS[j+2]}" || return 1 ;;
       publication|link-intent|remove-intent)
-        ms_row_find item "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" || return 1
+        ms_validation_find item "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" || return 1
         if [[ "$type" == link-intent ]]; then
-          ms_row_find publication "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" || return 1
+          ms_validation_find publication "${MS_ROWS[j]}" "${MS_ROWS[j+1]}" || return 1
           old_index=$MS_INDEX
           [[ "${MS_ROWS[j+6]}" == "${MS_ROWS[old_index+3]}" && "${MS_ROWS[j+5]}" == "${MS_ROWS[old_index+3]}/${MS_ROWS[old_index+6]}" ]] || return 1
         elif [[ "$type" == remove-intent ]]; then
-          ms_row_find release "${MS_ROWS[j+1]}" "${MS_ROWS[j+5]}" || return 1
+          ms_validation_find release "${MS_ROWS[j+1]}" "${MS_ROWS[j+5]}" || return 1
         fi ;;
 
     esac
     i=$((i + 2 + MS_ROWS[i+1]))
   done
+  MS_PREVIOUS_VALIDATED_STATE="$MS_VALIDATED_STATE" MS_PREVIOUS_VALIDATED_INDEX="${MS_VALIDATED_INDEX:-0}"
+  MS_VALIDATED_STATE="$snapshot" MS_VALIDATED_INDEX="${MS_INDEX:-0}"
 }
 
 ms_state_emit() {

@@ -142,6 +142,80 @@ def test_empty_managed_set_updates_only_project_without_profile_install(
     )
 
 
+def test_update_reapplies_the_dotfiles_profile_and_preserves_local_work(
+    engine: EngineEnv,
+) -> None:
+    runtime_origin = upstream(engine)
+    home = Path(engine.env["HOME"])
+    dotfiles_origin = home / "dotfiles-origin"
+    dotfiles_origin.mkdir()
+    git(engine, dotfiles_origin, "init", "-q", "--template=", "-b", "dotfiles-next")
+    git(engine, dotfiles_origin, "config", "user.name", "Fixture User")
+    git(engine, dotfiles_origin, "config", "user.email", "fixture@example.invalid")
+    (dotfiles_origin / "profiles").mkdir()
+    (dotfiles_origin / "profiles/linux-remote").write_text("common\nstarship\ntmux\n")
+    (dotfiles_origin / ".gitignore").write_text("*.local\n")
+    starship = "packages/starship/.config/starship.toml"
+    for path in ("packages/common/.editorconfig", starship,
+                 "packages/tmux/.tmux.conf", "packages/windows-only/settings"):
+        config_source = dotfiles_origin / path
+        config_source.parent.mkdir(parents=True, exist_ok=True)
+        config_source.write_text("# original\n")
+    commit(engine, dotfiles_origin)
+
+    dotfiles = home / "dotfiles with spaces"
+    git(engine, home, "clone", "-q", str(dotfiles_origin), str(dotfiles))
+    git(engine, dotfiles, "sparse-checkout", "set", "--cone", "profiles",
+        "packages/common", "packages/starship", "packages/tmux")
+    assert not (dotfiles / "packages/windows-only").exists()
+    config_home = Path(engine.env.get("XDG_CONFIG_HOME") or home / ".config")
+    config = config_home / "remote-ssh/config"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'REMOTE_SSH_DOTFILES_DIR="{dotfiles}"\n')
+    (runtime_origin / "revision.txt").write_text("new runtime")
+    commit(engine, runtime_origin)
+    (dotfiles_origin / starship).write_text("# upstream edit\n")
+    profile = dotfiles_origin / "profiles/linux-remote"
+    profile.write_text("common\nmissing-package\n")
+    commit(engine, dotfiles_origin)
+
+    result = command(engine, "update")
+    assert result.returncode != 0
+    assert "selects a missing package: missing-package" in result.stderr
+    assert not (engine.repo / "revision.txt").exists()
+
+    profile.write_text("common\nstarship # installed\n")
+    commit(engine, dotfiles_origin)
+    local_config = dotfiles / starship
+    local_config.write_text("# local edit\n")
+    result = command(engine, "update")
+    assert result.returncode != 0
+    assert "dotfiles has local changes" in result.stderr
+    assert local_config.read_text() == "# local edit\n"
+    assert not (engine.repo / "revision.txt").exists()
+
+    local_config.write_text("# original\n")
+    ignored = dotfiles / "packages/tmux/user.local"
+    ignored.write_text("keep this file\n")
+    result = command(engine, "update")
+    assert result.returncode != 0
+    assert "cannot narrow sparse checkout with ignored local files" in result.stderr
+    assert ignored.read_text() == "keep this file\n"
+    assert not (engine.repo / "revision.txt").exists()
+    ignored.rename(home / "user.local")
+
+    assert_ok(command(engine, "update"))
+    assert local_config.read_text() == "# upstream edit\n"
+    assert (engine.repo / "revision.txt").read_text() == "new runtime"
+    assert not (dotfiles / "packages/tmux").exists()
+    assert not (dotfiles / "packages/windows-only").exists()
+
+    profile.write_text("common\nstarship\ntmux\n")
+    commit(engine, dotfiles_origin)
+    assert_ok(command(engine, "update"))
+    assert (dotfiles / "packages/tmux/.tmux.conf").is_file()
+
+
 def test_uninstalled_tool_is_not_resurrected_by_unrelated_install_then_update(
     engine: EngineEnv,
 ) -> None:

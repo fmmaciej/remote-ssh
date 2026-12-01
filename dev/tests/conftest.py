@@ -165,6 +165,7 @@ def require_zsh() -> None:
 # Exact implementation-owned public additions while the feature is untracked.
 # Unknown untracked and ignored files are never fixture inputs.
 PUBLIC_RUNTIME_ADDITIONS = (
+    "lib/dotfiles-profile.sh",
     "tools/lib/managed.lib.sh",
     "tools/lib/commands/list.sh",
     "tools/lib/commands/check/environment.sh",

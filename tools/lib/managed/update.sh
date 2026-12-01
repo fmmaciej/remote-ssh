@@ -34,6 +34,94 @@ ms_update_preflight() {
   MS_OLD_HEAD="$(ms_git_read "$checkout" rev-parse --verify HEAD)" && ms_git_oid "$MS_OLD_HEAD"
 }
 
+ms_dotfiles_clean() {
+  local checkout="$1" status
+  status="$(ms_git_read "$checkout" status --porcelain --untracked-files=normal)" || return 1
+  if [[ -n "$status" ]]; then
+    ms_error "dotfiles has local changes; commit or set them aside before updating: $checkout"
+    return 1
+  fi
+}
+
+ms_prepare_dotfiles_update() {
+  local runtime="$1" configured="${REMOTE_SSH_DOTFILES_DIR:-}"
+  local checkout branch remote old target scope path
+  local -a paths=()
+  [[ -n "$configured" ]] || return 0
+  if [[ "$configured" != /* ]] || ! ms_physical_path "$configured"; then
+    ms_error "dotfiles requires an absolute checkout path: $configured"
+    return 1
+  fi
+  checkout="$MS_PATH"
+  if [[ "$checkout" == "$runtime" ||
+        "$(ms_git_read "$checkout" rev-parse --show-toplevel)" != "$checkout" ]] ||
+     ! ms_git_read "$checkout" cat-file -e 'HEAD:profiles/linux-remote' 2>/dev/null; then
+    ms_error "not a dotfiles Linux remote checkout: $checkout"
+    return 1
+  fi
+  ms_dotfiles_clean "$checkout" || return 1
+  if ! branch="$(ms_git_read "$checkout" symbolic-ref --quiet --short HEAD)" ||
+     ! remote="$(ms_git_read "$checkout" config --get "branch.$branch.remote")" ||
+     ! ms_git_read "$checkout" rev-parse --verify '@{upstream}^{commit}' >/dev/null; then
+    ms_error "dotfiles requires a branch with an upstream: $checkout"
+    return 1
+  fi
+  old="$(ms_git_read "$checkout" rev-parse --verify HEAD)" || return 1
+  printf '[*] Checking dotfiles upstream in %s\n' "$checkout"
+  git "${MS_GIT_MUTATION_FLAGS[@]}" -C "$checkout" fetch --no-tags -- "$remote" || return 1
+  target="$(ms_git_read "$checkout" rev-parse --verify '@{upstream}^{commit}')" || return 1
+  if ! ms_git_read "$checkout" merge-base --is-ancestor "$old" "$target"; then
+    ms_error "dotfiles upstream cannot be fast-forwarded: $checkout"
+    return 1
+  fi
+  # shellcheck source=/dev/null
+  . "$LIB_DIR/dotfiles-profile.sh"
+  scope="$(remote_ssh_dotfiles_profile_paths_at "$checkout" "$target")" || return 1
+  if [[ "$(ms_git_read "$checkout" config --bool core.sparseCheckout)" == true ]]; then
+    while IFS= read -r path; do paths+=("$path"); done <<< "$scope"
+    remote_ssh_dotfiles_sparse_safe "$checkout" "${paths[@]}" || return 1
+  fi
+  MS_DOTFILES_UPDATE=("$checkout" "$branch" "$old" "$target")
+}
+
+ms_dotfiles_snapshot_matches() {
+  local checkout="$1" branch="$2" old="$3"
+  ms_dotfiles_clean "$checkout" || return 1
+  if [[ "$(ms_git_read "$checkout" symbolic-ref --quiet --short HEAD)" != "$branch" ||
+        "$(ms_git_read "$checkout" rev-parse --verify HEAD)" != "$old" ]]; then
+    ms_error "dotfiles checkout changed during update: $checkout"
+    return 1
+  fi
+}
+
+ms_dotfiles_sparse_matches() {
+  local checkout="$1" branch="$2" head="$3"; shift 3
+  ms_dotfiles_snapshot_matches "$checkout" "$branch" "$head" &&
+    remote_ssh_dotfiles_sparse_safe "$checkout" "$@"
+}
+
+ms_finish_dotfiles_update() {
+  local checkout="$1" branch="$2" old="$3" target="$4"
+  local scope path
+  local -a paths=()
+  if [[ "$(ms_git_read "$checkout" config --bool core.sparseCheckout)" == true ]]; then
+    # The update continuation has reloaded the code from the refreshed runtime.
+    # shellcheck source=/dev/null
+    . "$LIB_DIR/dotfiles-profile.sh"
+    scope="$(remote_ssh_dotfiles_profile_paths_at "$checkout" "$target")" || return 1
+    while IFS= read -r path; do paths+=("$path"); done <<< "$scope"
+  fi
+  printf '[*] Updating dotfiles in %s\n' "$checkout"
+  ms_lock_mutate_guarded ms_dotfiles_snapshot_matches 3 "$checkout" "$branch" "$old" \
+    git "${MS_GIT_MUTATION_FLAGS[@]}" -C "$checkout" merge --ff-only --no-overwrite-ignore "$target" ||
+    return 1
+  if [[ -n "${paths[0]-}" ]]; then
+    ms_lock_mutate_guarded ms_dotfiles_sparse_matches "$((3 + ${#paths[@]}))" \
+      "$checkout" "$branch" "$target" "${paths[@]}" \
+      git "${MS_GIT_MUTATION_FLAGS[@]}" -C "$checkout" sparse-checkout set --cone -- "${paths[@]}"
+  fi
+}
+
 ms_checkout_guard() {
   local checkout="$1" expected="$2" actual
   ms_physical_path "$REPO_DIR" && [[ "$MS_PATH" == "$checkout" && -d "$checkout/.git" ]] || return 1
@@ -178,12 +266,14 @@ ms_maintained_preflight() {
 
 ms_update_run() {
   local repo="$1" checkout upstream initial_upstream remote branch target code attempt acquired=0 i
+  local -a MS_DOTFILES_UPDATE=()
   command -v git >/dev/null 2>&1 || { printf 'git is required for update.\n' >&2; return 127; }
   ms_physical_path "$repo" || return 1
   checkout="$MS_PATH"
   printf '[*] Reading managed installation state\n'
   ms_update_preflight "$checkout" && ms_state_load || return 1
   initial_upstream="$MS_UPSTREAM"
+  ms_prepare_dotfiles_update "$checkout" || return 1
   MS_RECOVERY_COMMAND=update
   for attempt in 1 2 3; do
     printf '[*] Checking managed tools (attempt %s/3)\n' "$attempt"
@@ -235,13 +325,16 @@ ms_update_run() {
   for ((i=0; i<${#MS_LOCK_ROOTS[@]}; i++)); do continuation+=("${MS_LOCK_ROOTS[i]}" "${MS_LOCK_TOKENS[i]}" "${MS_LOCK_TICKETS[i]}"); done
   export INSTALL_PREFIX INSTALL_BIN_DIR
   # Same owner PID and tickets, fresh private code; no hidden public CLI flag.
-  exec "$BASH" "$checkout/tools/lib/managed/continue-update.sh" "${continuation[@]}"
+  exec "$BASH" "$checkout/tools/lib/managed/continue-update.sh" "${continuation[@]}" \
+    ${MS_DOTFILES_UPDATE[@]+"${MS_DOTFILES_UPDATE[@]}"}
 }
 
 ms_continue_update_run() {
   local expected_prefix="$1" expected_bin="$2" generation="$3" batch="$4" count="$5" root token ticket i j phase checkout target tool platform os arch libc code
   shift 5
-  ms_uint "$generation" && ms_uint "$count" && (($# == count * 3 && count > 0)) || return 1
+  # A dotfiles update adds the checkout, branch, old HEAD and target to the lock tickets.
+  ms_uint "$generation" && ms_uint "$count" &&
+    ((count > 0 && ($# == count * 3 || $# == count * 3 + 4))) || return 1
   ms_state_load && [[ "$MS_PREFIX" == "$expected_prefix" && "$MS_BIN" == "$expected_bin" && "$MS_GENERATION" == "$generation" ]] || return 1
   MS_LOCK_OWNER="$$" MS_LOCK_SUBSHELL="$BASH_SUBSHELL" MS_LOCK_ROOTS=() MS_LOCK_TOKENS=() MS_LOCK_TICKETS=()
   for ((i=0; i<count; i++)); do
@@ -295,5 +388,11 @@ ms_continue_update_run() {
     fi
   done
   ms_recovery_gate && ms_batch_report || return 1
+  if (($# == 4)); then
+    if ! ms_finish_dotfiles_update "$@"; then
+      printf 'remote-ssh refreshed; dotfiles update failed. Resolve the issue and rerun update.\n' >&2
+      return 1
+    fi
+  fi
   if ((${#members[@]} == 0)); then printf 'No managed tools; project-only update completed.\n'; else printf 'Project and managed tools updated.\n'; fi
 }

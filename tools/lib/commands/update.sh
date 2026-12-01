@@ -17,6 +17,10 @@ remote_ssh_cmd_update_run() {
   local repo_dir="$1"; shift
   (($# == 0)) || { remote_ssh_cmd_update_usage >&2; return 1; }
   command -v git >/dev/null 2>&1 || { printf 'git is required for update.\n' >&2; return 127; }
+  # Read the same setting as remote-ssh shell, including for a standalone CLI.
+  # shellcheck source=/dev/null
+  . "$SHELL_DIR/config.lib.sh"
+  remote_ssh_config_load || return 1
   remote_ssh_cmd_require_managed_libs
   ms_update_run "$repo_dir"
 }

@@ -33,6 +33,7 @@ REMOTE_SSH_UPDATE_CHECK
 REMOTE_SSH_UPDATE_CHECK_INTERVAL
 REMOTE_SSH_ENABLE_GIT_SESSION_IDENTITY
 REMOTE_SSH_ENABLE_FLYLINE
+REMOTE_SSH_DOTFILES_DIR
 NO_COLOR
 ```
 
@@ -43,6 +44,12 @@ remote-ssh.
 experimental release status and qualified Bash/platform combination. Editor
 selection is once per process, so changing the value and running `rcrc` does
 not switch an existing editor. Start a new shell with the desired setting.
+
+`REMOTE_SSH_DOTFILES_DIR` is the absolute path to the optional Linux remote
+dotfiles checkout. The shell reads the Starship and tmux configuration
+selected by `profiles/linux-remote` there. `remote-ssh update` keeps the
+checkout in sync with its upstream and reapplies that selection in a sparse
+checkout.
 
 To inspect effective values and whether they came from the environment, config
 file, or defaults, run:

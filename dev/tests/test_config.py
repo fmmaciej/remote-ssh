@@ -43,6 +43,7 @@ def test_config_literal_parser_and_compatibility_lookups(
             "REMOTE_SSH_UPDATE_CHECK_INTERVAL=one=two\n"
             'REMOTE_SSH_ENABLE_GIT_SESSION_IDENTITY="double"\n'
             'REMOTE_SSH_ENABLE_FLYLINE="1"\n'
+            'REMOTE_SSH_DOTFILES_DIR="/home/test/my dotfiles"\n'
             "NO_COLOR=  '  '  "
         ).encode()
     )
@@ -56,6 +57,7 @@ def test_config_literal_parser_and_compatibility_lookups(
         "one=two",
         "double",
         "1",
+        "/home/test/my dotfiles",
         "  ",
     ]
     script = r"""

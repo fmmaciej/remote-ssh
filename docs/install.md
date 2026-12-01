@@ -397,3 +397,16 @@ To only check whether the upstream checkout changed:
 ```bash
 remote-ssh update check
 ```
+
+### With a dotfiles checkout
+
+The `dotfiles-next` bootstrap uses an ordinary tracking branch of this
+repository and sets `REMOTE_SSH_DOTFILES_DIR` to the dotfiles checkout.
+`remote-ssh shell` uses Starship and tmux configuration from that checkout
+when the corresponding packages are selected in `profiles/linux-remote`.
+When the setting is present, `remote-ssh update` also fast-forwards dotfiles
+from its own upstream and updates the package selection in sparse checkouts.
+It stops before updating the runtime if dotfiles has local changes, cannot
+fast-forward or has an invalid upstream profile. It also refuses to narrow
+the checkout if doing so could remove ignored local files. Run the bootstrap
+again to convert a matching full checkout to sparse.
